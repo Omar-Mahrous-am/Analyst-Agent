@@ -123,10 +123,8 @@ class AnalystAgent(BaseController):
             {
                 "output_pdf": "output_pdf",
                 "plan_advanced_analysis": "plan_advanced_analysis"
-            },
-            max_consecutive_loop_count=3,
-            
-        )
+            }
+            )
         graph.add_edge("output_pdf", END)
         
         graph.add_edge("execute_sql_v2", END)
