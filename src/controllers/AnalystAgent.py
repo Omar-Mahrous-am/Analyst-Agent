@@ -137,7 +137,7 @@ class AnalystAgent(BaseController):
 
     def intent_router_node(self, state: AgentState) -> dict:
         """Categorize whether the user query requires a DB SQL query or a general web search."""
-        system_msg = "You are an intent classifier. Categorize whether the user query requires a database SQL query or a general web search."
+        system_msg = "You are an intent classifier. Categorize whether the user query requires a database SQL query or a general web search please choose one class of two classes [general web search, sql database query] and don't generate any other words."
         user_prompt = f"User Question: {state['question']}"
 
         response_text = self.model_intent.generate(prompt=user_prompt, system_instruction=system_msg)
