@@ -3,13 +3,16 @@ from pathlib import Path
 import aisuite as ai
 from dotenv import load_dotenv
 from src.stores.llm.LLMInterface import LLMInterface
+from langsmith import traceable
 
+env_path = Path(__file__).resolve().parents[3] / ".env"
+load_dotenv(env_path)
 
-SRC_DIR = Path(__file__).resolve().parents[3]
-env_path = SRC_DIR / ".env"
-
-
-load_dotenv(dotenv_path=env_path)
+print("ENV PATH:", env_path)
+print("ENV EXISTS:", env_path.exists())
+print("LANGSMITH_TRACING:", os.getenv("LANGSMITH_TRACING"))
+print("LANGSMITH_API_KEY loaded:", bool(os.getenv("LANGSMITH_API_KEY")))
+print("LANGSMITH_PROJECT:", os.getenv("LANGSMITH_PROJECT"))
 
 class AISuiteProvider(LLMInterface):
     def __init__(self, model_name: str, client=None):
@@ -29,21 +32,37 @@ class AISuiteProvider(LLMInterface):
         self.tools = tools
         return self
 
-    def generate(self, prompt: str, system_instruction: str = "", use_tools: bool = True) -> str:
+    @traceable(name="AISuite LLM Call",run_type="llm")
+    def generate(
+        self,
+        prompt: str,
+        system_instruction: str = "",
+        use_tools: bool = True
+    ) -> str:
+
         messages = []
+
         if system_instruction:
-            messages.append({"role": "system", "content": system_instruction})
-        messages.append({"role": "user", "content": prompt})
+            messages.append({
+                "role": "system",
+                "content": system_instruction
+            })
+
+        messages.append({
+            "role": "user",
+            "content": prompt
+        })
 
         kwargs = {
             "model": self.model_name,
             "messages": messages,
             "temperature": 0.0,
         }
-        
-        
+
         if use_tools and self.tools:
             kwargs["tools"] = self.tools
 
+        # Call LLM through AISuite
         response = self.client.chat.completions.create(**kwargs)
+
         return response.choices[0].message.content
