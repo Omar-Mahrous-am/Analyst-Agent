@@ -175,6 +175,12 @@ export function applyEvent(turn, event) {
       return {
         ...turn,
         dfV2: data?.df_v2 ?? turn.dfV2,
+        figures: [],
+        executionOutput: "",
+        analysisCode: "",
+        reflection: "",
+        score: null,
+        pdfPath: "",
         stage: "execute_sql_v2_for_analysis",
       };
 
@@ -187,6 +193,8 @@ export function applyEvent(turn, event) {
       return {
         ...turn,
         code: codeText || turn.code,
+        analysisCode: codeText || turn.analysisCode,
+        analysisAttempts: data?.analysis_attempts ?? turn.analysisAttempts,
         stage: node,
       };
     }
@@ -200,6 +208,8 @@ export function applyEvent(turn, event) {
       return {
         ...turn,
         code: parts.join("\n\n"),
+        executionOutput: data?.execution_output ?? turn.executionOutput,
+        figures: Array.isArray(data?.figures) ? data.figures : turn.figures,
         stage: "execution",
       };
     }
@@ -213,6 +223,8 @@ export function applyEvent(turn, event) {
       return {
         ...turn,
         code: parts.join("\n\n"),
+        score: data?.analysis_plan_score ?? turn.score,
+        reflection: data?.reflection ?? turn.reflection,
         stage: "reflect_advanced_analysis",
       };
     }
@@ -226,6 +238,7 @@ export function applyEvent(turn, event) {
       return {
         ...turn,
         code: parts.join("\n\n"),
+        pdfPath: data?.pdf_path ?? turn.pdfPath,
         stage: "output_pdf",
       };
     }
