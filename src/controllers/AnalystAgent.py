@@ -3,7 +3,7 @@ import os
 import sqlite3
 import pandas as pd
 from pathlib import Path
-from typing import TypedDict, List, Annotated
+from typing import TypedDict, List, Annotated, Any
 from dotenv import load_dotenv
 from langgraph.graph import START, END, StateGraph
 from langgraph.graph.message import add_messages
@@ -11,7 +11,7 @@ from langgraph.types import interrupt, Command
 from langchain_core.messages import AIMessage
 from .BaseController import BaseController
 from src.stores.llm.providers.AISuiteProvider import AISuiteProvider
-from src.stores.llm.templates.locales.en.en_prompts import system_prompt
+from src.stores.llm.templates.locales.en.en_prompts import system_prompt, bi_system_prompt
 from src.workflows import SQLReflectionWorkflow, WebSearchWorkflow, PythonCodeGenWorkflow
 from tavily import TavilyClient
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -38,15 +38,23 @@ class AgentState(TypedDict):
     model: str
     db_path: str
     sql_v1: str
-    df_v1: dict
+    df_v1: Any
     sql_v2: str
-    df_v2: dict
+    df_v2: Any
     intent: str
     result: str
     user_decision: str
     analysis_plan_code: str
     execution_output: str
-    analysis_plan_score:int
+    execution_ok: bool
+    figures: List[dict]
+    reflection: str
+    analysis_plan_score: float
+    # [ADDED]: eval_optimize_analysis_report already reads this key, but it was not declared
+    # in the state schema, so LangGraph silently dropped any update to it and the retry cap
+    # could never trigger.
+    analysis_attempts: int
+    pdf_path: str
 
 
 class AnalystAgent(BaseController):
@@ -74,7 +82,7 @@ class AnalystAgent(BaseController):
         # Initialize Workflow Instances
         self.sql_workflow = SQLReflectionWorkflow(client=self.client, system_prompt=self.system)
         self.web_workflow = WebSearchWorkflow(client=self.client, search_client=self.search_client)
-        self.python_workflow = PythonCodeGenWorkflow(client=self.client, system_prompt=self.system)
+        self.python_workflow = PythonCodeGenWorkflow(client=self.client, system_prompt=bi_system_prompt)
 
         # Initialize StateGraph
         graph = StateGraph(AgentState)
@@ -84,6 +92,8 @@ class AnalystAgent(BaseController):
         graph.add_node("execute_sql_v1", self._execute_sql_v1)
         graph.add_node("reflect_sql_v1", self._reflect_sql_v1)
         graph.add_node("execute_sql_v2", self._execute_sql_v2)
+        # [ADDED]: dedicated SQL v2 execution step for the Advanced Analysis path
+        graph.add_node("execute_sql_v2_for_analysis", self._execute_sql_v2_for_analysis)
         graph.add_node("route_intent", self.intent_router_node)
         graph.add_node("search_web", self._search_web)
         graph.add_node("plan_advanced_analysis", self._plan_advanced_analysis)
@@ -111,10 +121,13 @@ class AnalystAgent(BaseController):
             {
                 "generate_sql_v1": "generate_sql_v1",        # Path 1: Reject & Rewrite
                 "execute_sql_v2": "execute_sql_v2",          # Path 2: Direct SQL Execution
-                "plan_advanced_analysis": "plan_advanced_analysis" # Path 3: Advanced Analysis & Viz
+                # [MODIFIED]: Path 3 now executes SQL v2 first so df_v2 exists before planning
+                "execute_sql_v2_for_analysis": "execute_sql_v2_for_analysis"  # Path 3: Advanced Analysis & Viz
             }
         )
 
+        # [ADDED]: after SQL v2 has produced df_v2, continue into the existing analysis workflow
+        graph.add_edge("execute_sql_v2_for_analysis", "plan_advanced_analysis")
         graph.add_edge("plan_advanced_analysis", "execution")
         graph.add_edge("execution", "reflect_advanced_analysis")
         graph.add_conditional_edges(
@@ -122,6 +135,8 @@ class AnalystAgent(BaseController):
             self.eval_optimize_analysis_report,
             {
                 "output_pdf": "output_pdf",
+                # Retry loop goes back to planning only: df_v2 is already in state,
+                # so SQL v2 is NOT executed again.
                 "plan_advanced_analysis": "plan_advanced_analysis"
             }
             )
@@ -183,12 +198,15 @@ class AnalystAgent(BaseController):
         elif decision == "Direct SQL Execution":
             return "execute_sql_v2"
         else:
-            return "plan_advanced_analysis"
+            # [MODIFIED]: Advanced Analysis (and the previous default fallback) must run
+            # SQL v2 first, so df_v2 is available to plan_advanced_analysis.
+            return "execute_sql_v2_for_analysis"
 
 
 
     def eval_optimize_analysis_report(self, state: AgentState) -> str:
-        good_enough = state.get("analysis_plan_score", 0) >= 8   # adjust the threshold as you like
+        execution_ok = state.get("execution_ok", True)
+        good_enough = execution_ok and state.get("analysis_plan_score", 0) >= 8
         out_of_attempts = state.get("analysis_attempts", 0) >= 3  # hard stop for the retry loop
         return "output_pdf" if good_enough or out_of_attempts else "plan_advanced_analysis"
 
@@ -207,11 +225,43 @@ class AnalystAgent(BaseController):
     def _execute_sql_v2(self, state: AgentState) -> dict:
         return self.sql_workflow.execute_sql_v2(state)
 
+    def _execute_sql_v2_for_analysis(self, state: AgentState) -> dict:
+        """
+        [ADDED]: Runs the SAME SQL v2 execution logic used by the Direct SQL Execution path
+        (no duplicated database code), then guarantees df_v2 is in the returned state update
+        before plan_advanced_analysis runs.
+        """
+        if not state.get("sql_v2"):
+            raise ValueError("Advanced Analysis requires 'sql_v2' in state, but it is missing.")
+
+        update = dict(self.sql_workflow.execute_sql_v2(state))
+
+        if update.get("df_v2") is None:
+            raise RuntimeError(
+                "execute_sql_v2 did not return 'df_v2'; plan_advanced_analysis cannot run without it."
+            )
+
+        # Start the analysis state fresh for this run.
+        update["analysis_attempts"] = 0
+        update["analysis_plan_code"] = ""
+        update["execution_output"] = ""
+        update["execution_ok"] = False
+        update["figures"] = []
+        update["reflection"] = ""
+        update["analysis_plan_score"] = 0.0
+        update["pdf_path"] = ""
+        return update
+
     def _search_web(self, state: AgentState) -> dict:
         return self.web_workflow.search_web(state)
 
     def _plan_advanced_analysis(self, state: AgentState) -> dict:
-        return self.python_workflow.plan_advanced_analysis(state)
+        update = dict(self.python_workflow.plan_advanced_analysis(state))
+        # [ADDED]: count planning attempts so eval_optimize_analysis_report's cap (>= 3)
+        # actually stops the plan -> execution -> reflect loop. If the workflow already
+        # returns its own counter, keep it.
+        update.setdefault("analysis_attempts", state.get("analysis_attempts", 0) + 1)
+        return update
 
     def _execution(self, state: AgentState) -> dict:
         # The graph is sync (SqliteSaver), so run the async MCP call to completion here
@@ -222,4 +272,3 @@ class AnalystAgent(BaseController):
 
     def _output_pdf(self, state: AgentState) -> dict:
         return self.python_workflow.output_pdf(state)
-        
