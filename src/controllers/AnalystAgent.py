@@ -23,12 +23,16 @@ from src.controllers.DatabaseUpload import upload_database, delete_uploaded_file
 SRC_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(dotenv_path=SRC_DIR / ".env")
 
-db_path = get_session_db(file_id)
-SCHEMA_PATH = read_schema(db_path)
-
 # Setup assets directory for checkpoints
 assets_dir = SRC_DIR / "assets"
 assets_dir.mkdir(parents=True, exist_ok=True)
+
+
+def get_session_schema(file_id: str):
+    db_path = get_session_db(file_id)
+    schema_path = read_schema(db_path)
+    return db_path, schema_path
+
 
 # Define the State dictionary for the LangGraph workflow
 class AgentState(TypedDict):
@@ -58,8 +62,8 @@ class AgentState(TypedDict):
 
 
 class AnalystAgent(BaseController):
-    def __init__(self, model: str = None, tools: List = None, system: str = system_prompt.format(schema=db_schema)):
-        self.system = system
+    def __init__(self, model: str = None, tools: List = None, system: str = None, db_schema: str = ""):
+        self.system = system if system is not None else system_prompt.format(schema=db_schema)
         model = model or os.getenv("MODEL", "cohere:command-a-03-2025")
         classifiermodel = os.getenv("CLASSIFIER_MODEL")
         

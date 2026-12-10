@@ -19,10 +19,6 @@ sql_router = APIRouter(prefix="/api/v1/analyst", tags=["SQL Analyst"])
 tools = []
 
 model_name = os.getenv("MODEL", "cohere:command-a-03-2025")
-db_path = get_session_db(file_id)
-SCHEMA_PATH = read_schema(db_path)
-
-
 
 agent = AnalystAgent(model=model_name, tools=tools)
 
@@ -37,6 +33,10 @@ def graph_encoder(obj):
 @sql_router.post("/sql_gen")
 async def run_analyst_query(payload: QueryRequest):
     try:
+        file_id = getattr(payload, "file_id", None)
+        db_path = get_session_db(file_id)
+        db_schema = read_schema(db_path)
+
         # Create a thread owned by this user
         thread_id = create_thread(user_id=payload.user_id)
 
