@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from src.routes.Sql_with_reflection import sql_router
+from src.routes.Upload_DB import router
 
 
 
@@ -18,5 +19,7 @@ def welcome():
 
 
 app.include_router(sql_router)
+app.include_router(router)
+
 
 

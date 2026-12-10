@@ -7,6 +7,8 @@ from src.schemas.sql import QueryRequest, ResumeRequest
 from src.controllers.AnalystAgent import AnalystAgent
 from src.models.thread_store import create_thread, verify_thread_owner
 from dotenv import load_dotenv
+from src.controllers.DatabaseUpload import upload_database, delete_uploaded_file, get_session_db, read_schema
+
 
 from langgraph.types import Interrupt, Command
 
@@ -17,11 +19,10 @@ sql_router = APIRouter(prefix="/api/v1/analyst", tags=["SQL Analyst"])
 tools = []
 
 model_name = os.getenv("MODEL", "cohere:command-a-03-2025")
-db_path = os.getenv("DB_PATH", "./db.sqlite")
-SCHEMA_PATH = SRC_DIR / "schema.txt"
+db_path = get_session_db(file_id)
+SCHEMA_PATH = read_schema(db_path)
 
-with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
-    db_schema = f.read()
+
 
 agent = AnalystAgent(model=model_name, tools=tools)
 

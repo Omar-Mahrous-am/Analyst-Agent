@@ -17,14 +17,14 @@ from tavily import TavilyClient
 from langgraph.checkpoint.sqlite import SqliteSaver
 import asyncio
 
+from src.controllers.DatabaseUpload import upload_database, delete_uploaded_file, get_session_db, read_schema
+
 # Load environment variables
 SRC_DIR = Path(__file__).resolve().parents[1]
 load_dotenv(dotenv_path=SRC_DIR / ".env")
 
-# Load Database Schema
-SCHEMA_PATH = SRC_DIR / "schema.txt"
-with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
-    db_schema = f.read()
+db_path = get_session_db(file_id)
+SCHEMA_PATH = read_schema(db_path)
 
 # Setup assets directory for checkpoints
 assets_dir = SRC_DIR / "assets"
