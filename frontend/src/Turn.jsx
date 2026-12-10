@@ -1,84 +1,43 @@
 import { useState } from "react";
 import DataTable from "./DataTable.jsx";
+import DataChart from "./components/DataChart.jsx";
+import MarkdownRenderer from "./components/MarkdownRenderer.jsx";
+import SqlCodeBlock from "./components/SqlCodeBlock.jsx";
+import WorkflowStepper from "./components/WorkflowStepper.jsx";
+import {
+  AlertIcon,
+  BrandMark,
+  ChartBarIcon,
+  CheckIcon,
+  CloseIcon,
+  CodeIcon,
+  CopyIcon,
+  DownloadIcon,
+  FileTextIcon,
+  PlayIcon,
+  RotateCcwIcon,
+  SparklesIcon,
+  TableIcon,
+} from "./components/Icons.jsx";
 
 const STAGE_LABELS = {
-  route_intent: "Classifying question",
+  route_intent: "Understanding question",
   generate_sql_v1: "Generating SQL",
-  execute_sql_v1: "Running query",
-  reflect_sql_v1: "Reviewing SQL",
-  awaiting_decision: "Waiting for your decision",
-  execute_sql_v2: "Running approved query",
-  execute_sql_v2_for_analysis: "Running approved query",
-  plan_advanced_analysis: "Generating analysis code",
-  python_code_generator: "Generating analysis code",
-  execution: "Executing Python sandbox",
-  reflect_advanced_analysis: "Reviewing analysis",
-  output_pdf: "Building BI PDF report",
-  search_web: "Searching the web",
+  execute_sql_v1: "Testing query",
+  reflect_sql_v1: "Validating SQL",
+  awaiting_decision: "Awaiting review",
+  execute_sql_v2: "Executing query",
+  execute_sql_v2_for_analysis: "Executing query for analysis",
+  plan_advanced_analysis: "Planning Python analysis",
+  python_code_generator: "Planning Python analysis",
+  execution: "Running Python BI",
+  reflect_advanced_analysis: "Reviewing insights",
+  output_pdf: "Building BI report",
+  search_web: "Generating answer",
   done: "Completed",
+  stopped: "Stopped",
   error: "Error",
 };
-
-const SQL_KEYWORDS = new Set([
-  "SELECT", "FROM", "WHERE", "GROUP", "BY", "ORDER", "LIMIT", "OFFSET", "AS",
-  "JOIN", "INNER", "LEFT", "RIGHT", "OUTER", "ON", "AND", "OR", "NOT", "IN",
-  "IS", "NULL", "DESC", "ASC", "DISTINCT", "HAVING", "CASE", "WHEN", "THEN",
-  "ELSE", "END", "UNION", "ALL", "WITH", "OVER", "PARTITION", "BETWEEN", "LIKE",
-]);
-
-const SQL_FUNCTIONS = new Set(["SUM", "AVG", "COUNT", "MIN", "MAX", "ROUND", "COALESCE", "CAST"]);
-
-function SqlCodeBlock({ sql, label = "SQL" }) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    try {
-      await navigator.clipboard.writeText(sql);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Ignore clipboard errors in restricted contexts
-    }
-  };
-
-  // Tokenize SQL safely into styled spans without innerHTML
-  const tokens = sql.split(/('[^']*'|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g);
-
-  return (
-    <div className="code-card">
-      <div className="code-toolbar">
-        <span className="code-lang">
-          <span className="code-dot" />
-          {label}
-        </span>
-        <button type="button" className="copy-btn" onClick={handleCopy}>
-          {copied ? "Copied" : "Copy"}
-        </button>
-      </div>
-      <pre className="code-block">
-        <code>
-          {tokens.map((tok, idx) => {
-            if (!tok) return null;
-            if (tok.startsWith("'") && tok.endsWith("'")) {
-              return <span key={idx} className="tok-str">{tok}</span>;
-            }
-            if (/^\d+(?:\.\d+)?$/.test(tok)) {
-              return <span key={idx} className="tok-num">{tok}</span>;
-            }
-            const upper = tok.toUpperCase();
-            if (SQL_KEYWORDS.has(upper)) {
-              return <span key={idx} className="tok-kw">{tok}</span>;
-            }
-            if (SQL_FUNCTIONS.has(upper)) {
-              return <span key={idx} className="tok-fn">{tok}</span>;
-            }
-            return tok;
-          })}
-        </code>
-      </pre>
-    </div>
-  );
-}
 
 function buildRealKpis(turn) {
   const rows = Array.isArray(turn.dfV2) ? turn.dfV2 : null;
@@ -95,13 +54,15 @@ function buildRealKpis(turn) {
     },
   ];
 
-  // Find first meaningful numeric metric column (skip ID columns)
   const metricCol = cols.find(
     (c) => typeof rows[0][c] === "number" && !/(^id$|_id$)/i.test(c)
   );
 
   if (metricCol) {
-    const sumVal = rows.reduce((acc, r) => acc + (typeof r[metricCol] === "number" ? r[metricCol] : 0), 0);
+    const sumVal = rows.reduce(
+      (acc, r) => acc + (typeof r[metricCol] === "number" ? r[metricCol] : 0),
+      0
+    );
     const labelCol = cols.find((c) => typeof rows[0][c] === "string");
     cards.push({
       label: `Total ${metricCol.replace(/_/g, " ")}`,
@@ -109,10 +70,13 @@ function buildRealKpis(turn) {
       sub: `Across ${rows.length} ${rows.length === 1 ? "record" : "records"}`,
     });
     if (labelCol && rows.length > 1) {
-      const topRow = rows[0];
+      const topRow = rows.reduce(
+        (best, cur) => ((cur[metricCol] ?? -Infinity) > (best[metricCol] ?? -Infinity) ? cur : best),
+        rows[0]
+      );
       const topShare = sumVal > 0 ? ((topRow[metricCol] / sumVal) * 100).toFixed(1) : null;
       cards.push({
-        label: `Top ${labelCol.replace(/_/g, " ")}`,
+        label: `Peak ${labelCol.replace(/_/g, " ")}`,
         value: String(topRow[labelCol]),
         sub: topShare
           ? `${topRow[metricCol].toLocaleString(undefined, { maximumFractionDigits: 2 })} (${topShare}%)`
@@ -121,125 +85,211 @@ function buildRealKpis(turn) {
     }
   }
 
-  if (turn.figures?.length > 0 || turn.score !== null) {
+  if (turn.figures?.length > 0 || (turn.score !== null && turn.score !== undefined)) {
     cards.push({
       label: "BI Output",
       value: turn.figures?.length ? `${turn.figures.length} Charts` : "Analyzed",
-      sub: turn.score !== null && turn.score !== undefined ? `Review score: ${turn.score}/10` : "Python sandbox",
+      sub:
+        turn.score !== null && turn.score !== undefined
+          ? `Quality score: ${turn.score}/10`
+          : "Python sandbox",
     });
   }
 
   return cards.slice(0, 4);
 }
 
-function decisionIcon(option) {
+function DecisionIcon({ option }) {
   const lower = option.toLowerCase();
-  if (lower.includes("direct") || lower.includes("execute")) return "▶";
-  if (lower.includes("reject") || lower.includes("rewrite")) return "↺";
-  if (lower.includes("advanced") || lower.includes("analysis")) return "✦";
-  return "•";
+  if (lower.includes("direct") || lower.includes("execute")) return <PlayIcon size={13} />;
+  if (lower.includes("reject") || lower.includes("rewrite")) return <RotateCcwIcon size={13} />;
+  if (lower.includes("advanced") || lower.includes("analysis")) return <SparklesIcon size={13} />;
+  return null;
 }
 
-export default function Turn({ turn, isStreaming, onDecision }) {
-  const stageText = STAGE_LABELS[turn.stage] || (turn.status === "streaming" ? "Working" : "");
+export default function Turn({ turn, isStreaming, onDecision, onRetry }) {
+  const [expandedFig, setExpandedFig] = useState(null);
+  const [copiedPdfPath, setCopiedPdfPath] = useState(false);
+
+  const stageText =
+    STAGE_LABELS[turn.stage] || (turn.status === "streaming" ? "Processing" : "");
   const isWorking = turn.status === "streaming";
   const kpis = buildRealKpis(turn);
+
   const hasStructuredAnalysis =
     Boolean(turn.analysisCode) ||
     Boolean(turn.executionOutput) ||
     (turn.figures && turn.figures.length > 0) ||
     Boolean(turn.pdfPath);
 
+  const isWebStreaming = isWorking && (turn.stage === "search_web" || turn.intent === "General Q");
+
+  const handleCopyPdfPath = async () => {
+    if (!turn.pdfPath) return;
+    try {
+      await navigator.clipboard.writeText(turn.pdfPath);
+      setCopiedPdfPath(true);
+      setTimeout(() => setCopiedPdfPath(false), 1600);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const handleDownloadFigure = (fig, idx) => {
+    const link = document.createElement("a");
+    link.href = `data:image/png;base64,${fig.b64}`;
+    const safeTitle = (fig.title || `chart-${idx + 1}`)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/(^-|-$)/g, "");
+    link.download = `${safeTitle || "chart"}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
   return (
-    <article className="turn-card">
-      <div className="turn-question">
-        <div className="avatar avatar-user" aria-hidden="true">U</div>
-        <div className="question-content">
-          <div className="question-meta">
-            <span className="role-label">Your Query</span>
-            {turn.threadId && (
-              <span className="thread-chip" title={turn.threadId}>
-                Thread {turn.threadId.slice(0, 8)}
-              </span>
-            )}
+    <article className="turn-block">
+      {/* User Prompt Row */}
+      <div className="user-message-row">
+        <div className="user-message-card">
+          <div className="user-avatar" aria-hidden="true">You</div>
+          <div className="user-message-content">
+            <div className="message-meta">
+              <span className="meta-role">Prompt</span>
+              {turn.threadId && (
+                <span className="thread-badge" title={`Thread ID: ${turn.threadId}`}>
+                  #{turn.threadId.slice(0, 8)}
+                </span>
+              )}
+            </div>
+            <p className="user-prompt-text">{turn.question}</p>
           </div>
-          <p>{turn.question}</p>
         </div>
       </div>
 
-      <div className="turn-body">
-        <div className="ai-header-row">
-          <div className="ai-badge-group">
-            <div className="avatar avatar-ai" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="2.2">
-                <path d="M12 2L15 9L22 12L15 15L12 22L9 15L2 12L9 9L12 2Z" />
-              </svg>
+      {/* Assistant Response Container */}
+      <div className="assistant-card">
+        <div className="assistant-header">
+          <div className="assistant-identity">
+            <div className="assistant-avatar" aria-hidden="true">
+              <BrandMark size={15} />
             </div>
-            <span className="ai-name">Analyst Agent</span>
-            {turn.intent && <span className="intent-pill">{turn.intent}</span>}
+            <span className="assistant-name">Analyst Agent</span>
+            {turn.intent && <span className="intent-badge">{turn.intent}</span>}
           </div>
 
           {stageText && (
-            <span className={`stage-badge stage-${turn.status}`}>
+            <span className={`status-pill status-${turn.status}`}>
               {isWorking && <span className="spinner" aria-hidden="true" />}
-              {stageText}
+              {turn.status === "done" && <CheckIcon size={12} />}
+              <span>{stageText}</span>
             </span>
           )}
         </div>
 
+        {/* Real-time workflow progress connected directly to LangGraph SSE nodes */}
+        <WorkflowStepper turn={turn} />
+
+        {/* Live initial generation placeholder so user immediately sees streaming start */}
+        {isWorking && !turn.answer && !turn.sqlV1 && !turn.sqlV2 && turn.dfV2 === null && (
+          <div className="streaming-placeholder" role="status" aria-live="polite">
+            <span className="typing-dots" aria-hidden="true">
+              <span />
+              <span />
+              <span />
+            </span>
+            <span>
+              {turn.stage === "search_web"
+                ? "Synthesizing web research..."
+                : turn.stage === "route_intent"
+                ? "Analyzing intent and routing workflow..."
+                : "Running analysis pipeline..."}
+            </span>
+          </div>
+        )}
+
+        {/* Progressive streaming response (Web synthesis or text answer) */}
+        {(turn.answer || isWebStreaming) && (
+          <section className="answer-section" aria-live="polite">
+            <div className="section-heading">
+              <span className="section-badge">
+                <SparklesIcon size={13} />
+              </span>
+              <h3>{turn.intent === "General Q" ? "AI Synthesis" : "Response"}</h3>
+              {isWebStreaming && <span className="streaming-tag">Streaming live</span>}
+            </div>
+            <MarkdownRenderer content={turn.answer} isStreaming={isWebStreaming} />
+          </section>
+        )}
+
+        {/* Collapsible SQL v1 & draft validation */}
         {(turn.sqlV1 || turn.dfV1 !== null) && (
-          <details className="v1-details">
+          <details className="collapsible-panel" open={isWorking && !turn.sqlV2 && !turn.interrupt}>
             <summary>
-              <span className="summary-icon">◇</span>
-              Initial SQL (v1) &amp; draft validation results
+              <CodeIcon size={14} />
+              <span>Initial SQL Draft (v1) &amp; Validation Output</span>
             </summary>
-            <div className="details-body">
-              {turn.sqlV1 && <SqlCodeBlock sql={turn.sqlV1} label="Draft SQL (v1)" />}
+            <div className="collapsible-body">
+              {turn.sqlV1 && <SqlCodeBlock code={turn.sqlV1} label="Draft SQL (v1)" language="sql" />}
               {turn.dfV1 !== null && (
-                <div className="block">
-                  <div className="block-label">Draft Output (v1)</div>
-                  <DataTable data={turn.dfV1} />
+                <div className="sub-block">
+                  <div className="sub-block-label">Validation Sample (v1)</div>
+                  <DataTable data={turn.dfV1} filenamePrefix="draft-v1" />
                 </div>
               )}
             </div>
           </details>
         )}
 
+        {/* Human-in-the-Loop Approval Card */}
         {turn.status === "awaiting_decision" && turn.interrupt && (
-          <div className="interrupt-box">
-            <div className="interrupt-header">
-              <span className="interrupt-dot" />
-              <div className="interrupt-title">
-                {turn.interrupt.action_required || "Please review the generated SQL"}
-              </div>
+          <section className="hitl-card" aria-label="SQL Review Required">
+            <div className="hitl-header">
+              <span className="hitl-badge">Action Required</span>
+              <h4>{turn.interrupt.action_required || "Please review the generated SQL"}</h4>
             </div>
+            <p className="hitl-desc">
+              Review the refined SQL query below and choose whether to run it directly, launch Python
+              BI analysis &amp; PDF reporting, or reject and regenerate.
+            </p>
             {(turn.interrupt.sql_v2 || turn.sqlV2) && (
-              <SqlCodeBlock sql={turn.interrupt.sql_v2 || turn.sqlV2} label="Reviewed SQL (v2)" />
+              <SqlCodeBlock
+                code={turn.interrupt.sql_v2 || turn.sqlV2}
+                label="Reviewed SQL (v2)"
+                language="sql"
+              />
             )}
-            <div className="decision-actions">
+            <div className="hitl-actions">
               {(turn.interrupt.options || []).map((option) => {
-                const isPrimary = option.toLowerCase().includes("advanced");
+                const lower = option.toLowerCase();
+                const isPrimary = lower.includes("advanced");
+                const isSecondary = lower.includes("direct");
                 return (
                   <button
                     key={option}
                     type="button"
-                    className={`decision-btn ${isPrimary ? "decision-btn-accent" : ""}`}
+                    className={`hitl-btn ${
+                      isPrimary ? "hitl-btn-amber" : isSecondary ? "hitl-btn-navy" : "hitl-btn-ghost"
+                    }`}
                     disabled={isStreaming}
                     onClick={() => onDecision(option)}
                   >
-                    <span className="btn-icon">{decisionIcon(option)}</span>
-                    {option}
+                    <DecisionIcon option={option} />
+                    <span>{option}</span>
                   </button>
                 );
               })}
             </div>
-          </div>
+          </section>
         )}
 
+        {/* Executed SQL v2 */}
         {turn.status !== "awaiting_decision" && turn.sqlV2 && (
-          <SqlCodeBlock sql={turn.sqlV2} label="Executed SQL (v2)" />
+          <SqlCodeBlock code={turn.sqlV2} label="Executed SQL (v2)" language="sql" />
         )}
 
+        {/* Real KPI Strip */}
         {kpis.length > 0 && (
           <div className="kpi-grid">
             {kpis.map((k) => (
@@ -252,30 +302,62 @@ export default function Turn({ turn, isStreaming, onDecision }) {
           </div>
         )}
 
+        {/* Interactive Chart from Real Query Results */}
+        {turn.dfV2 !== null && <DataChart data={turn.dfV2} />}
+
+        {/* Query Results Table */}
         {turn.dfV2 !== null && (
-          <section className="section-panel">
-            <div className="section-head">
-              <span className="section-icon">▤</span>
+          <section className="result-section">
+            <div className="section-heading">
+              <span className="section-badge">
+                <TableIcon size={13} />
+              </span>
               <h3>Query Results</h3>
             </div>
-            <DataTable data={turn.dfV2} />
+            <DataTable
+              data={turn.dfV2}
+              filenamePrefix={`analyst-results-${turn.threadId ? turn.threadId.slice(0, 8) : "data"}`}
+            />
           </section>
         )}
 
+        {/* Python BI Visual Analytics Charts */}
         {turn.figures && turn.figures.length > 0 && (
-          <section className="section-panel">
-            <div className="section-head">
-              <span className="section-icon">◔</span>
-              <h3>Visual Analytics</h3>
+          <section className="result-section">
+            <div className="section-heading">
+              <span className="section-badge">
+                <ChartBarIcon size={13} />
+              </span>
+              <h3>Advanced BI Visualizations</h3>
             </div>
             <div className="charts-grid">
               {turn.figures.map((fig, idx) => (
                 <figure key={idx} className="chart-card">
-                  <figcaption className="chart-header">
-                    <span className="chart-index">Chart {idx + 1}</span>
-                    <span className="chart-title">{fig.title || `Figure ${idx + 1}`}</span>
+                  <figcaption className="chart-card-head">
+                    <div className="chart-card-title-wrap">
+                      <span className="chart-index">Chart {idx + 1}</span>
+                      <span className="chart-title">{fig.title || `Figure ${idx + 1}`}</span>
+                    </div>
+                    <div className="chart-card-actions">
+                      <button
+                        type="button"
+                        className="chart-action-btn"
+                        onClick={() => handleDownloadFigure(fig, idx)}
+                        title="Download PNG"
+                      >
+                        <DownloadIcon size={13} />
+                      </button>
+                      <button
+                        type="button"
+                        className="chart-action-btn"
+                        onClick={() => setExpandedFig({ fig, idx })}
+                        title="Inspect larger view"
+                      >
+                        Expand
+                      </button>
+                    </div>
                   </figcaption>
-                  <div className="chart-frame">
+                  <div className="chart-frame" onClick={() => setExpandedFig({ fig, idx })}>
                     <img
                       src={`data:image/png;base64,${fig.b64}`}
                       alt={fig.title || `Chart ${idx + 1}`}
@@ -288,81 +370,139 @@ export default function Turn({ turn, isStreaming, onDecision }) {
           </section>
         )}
 
+        {/* Executive BI PDF Report Banner */}
         {turn.pdfPath && (
           <div className="pdf-banner">
-            <div className="pdf-banner-icon">PDF</div>
-            <div className="pdf-banner-text">
-              <strong>Executive BI Report Generated</strong>
-              <span>Saved to: <code>{turn.pdfPath}</code></span>
+            <div className="pdf-badge">
+              <FileTextIcon size={15} />
+              <span>PDF</span>
             </div>
-            {turn.score !== null && turn.score !== undefined && (
-              <span className="score-pill">Quality {turn.score}/10</span>
-            )}
+            <div className="pdf-meta">
+              <strong>Executive BI Report Generated</strong>
+              <span className="pdf-path">
+                <code>{turn.pdfPath}</code>
+              </span>
+            </div>
+            <div className="pdf-right">
+              {turn.score !== null && turn.score !== undefined && (
+                <span className={`score-pill ${turn.score >= 8 ? "score-good" : "score-warn"}`}>
+                  Quality {turn.score}/10
+                </span>
+              )}
+              <button
+                type="button"
+                className="copy-path-btn"
+                onClick={handleCopyPdfPath}
+                title="Copy report file path"
+              >
+                {copiedPdfPath ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+                <span>{copiedPdfPath ? "Copied" : "Copy path"}</span>
+              </button>
+            </div>
           </div>
         )}
 
+        {/* Computed Analytics Output & Collapsible Python Code / Reflection */}
         {hasStructuredAnalysis ? (
-          <details className="v1-details">
-            <summary>
-              <span className="summary-icon">⌘</span>
-              Python Sandbox Code, Console Metrics &amp; Reflection
-            </summary>
-            <div className="details-body">
-              {turn.executionOutput && (
-                <div className="block">
-                  <div className="block-label">Computed Analytics Output</div>
-                  <pre className="code-block">{turn.executionOutput}</pre>
+          <div className="analysis-details-stack">
+            {turn.executionOutput && (
+              <section className="callout-panel">
+                <div className="section-heading">
+                  <span className="section-badge">
+                    <SparklesIcon size={13} />
+                  </span>
+                  <h3>Computed Analytics Summary</h3>
                 </div>
-              )}
-              {turn.analysisCode && (
-                <div className="block">
-                  <div className="block-label">Generated Python Script</div>
-                  <pre className="code-block">{turn.analysisCode}</pre>
+                <pre className="analytics-stdout">{turn.executionOutput}</pre>
+              </section>
+            )}
+
+            {(turn.analysisCode || turn.reflection) && (
+              <details className="collapsible-panel">
+                <summary>
+                  <CodeIcon size={14} />
+                  <span>Python Analysis Script &amp; Quality Review</span>
+                </summary>
+                <div className="collapsible-body">
+                  {turn.analysisCode && (
+                    <SqlCodeBlock
+                      code={turn.analysisCode}
+                      label="Generated Python Script"
+                      language="python"
+                    />
+                  )}
+                  {turn.reflection && (
+                    <div className="sub-block">
+                      <div className="sub-block-label">Reviewer Evaluation</div>
+                      <pre className="analytics-stdout">{turn.reflection}</pre>
+                    </div>
+                  )}
                 </div>
-              )}
-              {turn.reflection && (
-                <div className="block">
-                  <div className="block-label">Reviewer Evaluation</div>
-                  <pre className="code-block">{turn.reflection}</pre>
-                </div>
-              )}
-            </div>
-          </details>
+              </details>
+            )}
+          </div>
         ) : (
           turn.code && (
-            <section className="section-panel">
-              <div className="section-head">
-                <span className="section-icon">⌘</span>
-                <h3>Advanced Analysis Output</h3>
-              </div>
-              <pre className="code-block">{turn.code}</pre>
-            </section>
+            <SqlCodeBlock code={turn.code} label="Analysis Output" language="python" />
           )
         )}
 
-        {turn.answer && (
-          <section className="answer-panel">
-            <div className="section-head">
-              <span className="section-icon">✦</span>
-              <h3>Synthesis &amp; Answer</h3>
-            </div>
-            <div className="answer-text">
-              {turn.answer}
-              {isWorking && turn.stage === "search_web" && <span className="cursor-blink" />}
-            </div>
-          </section>
-        )}
-
+        {/* Error Banner with Retry */}
         {turn.error && (
           <div className="error-box" role="alert">
-            <span className="error-icon">!</span>
-            <div>
-              <strong>Error</strong>
+            <span className="error-icon">
+              <AlertIcon size={15} />
+            </span>
+            <div className="error-content">
+              <strong>Unable to complete analysis</strong>
               <p>{turn.error}</p>
             </div>
+            {onRetry && !isStreaming && (
+              <button
+                type="button"
+                className="retry-btn"
+                onClick={() => onRetry(turn.question)}
+              >
+                <RotateCcwIcon size={13} />
+                <span>Retry</span>
+              </button>
+            )}
           </div>
         )}
       </div>
+
+      {/* Lightbox modal for inspecting Python BI PNG figures */}
+      {expandedFig && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setExpandedFig(null)}
+          role="dialog"
+          aria-modal="true"
+          aria-label={expandedFig.fig.title || "Chart Preview"}
+        >
+          <div className="figure-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="figure-modal-head">
+              <strong>{expandedFig.fig.title || `Figure ${expandedFig.idx + 1}`}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setExpandedFig(null)}
+                aria-label="Close chart preview"
+              >
+                <CloseIcon size={16} />
+              </button>
+            </div>
+            <img
+              src={`data:image/png;base64,${expandedFig.fig.b64}`}
+              alt={expandedFig.fig.title || "Expanded chart"}
+              className="figure-modal-img"
+            />
+            {expandedFig.fig.caption && (
+              <p className="figure-modal-caption">{expandedFig.fig.caption}</p>
+            )}
+          </div>
+        </div>
+      )}
     </article>
   );
 }

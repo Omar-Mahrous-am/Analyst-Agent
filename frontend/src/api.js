@@ -1,4 +1,4 @@
-const API_BASE = (import.meta.env.VITE_API_BASE || "").replace(/\/$/, "");
+const API_BASE = ((import.meta.env && import.meta.env.VITE_API_BASE) || "").replace(/\/$/, "");
 
 export function apiUrl(path) {
   return `${API_BASE}${path}`;
@@ -14,28 +14,101 @@ export function getUserId() {
   return id;
 }
 
-export async function streamSSE(url, body, onEvent) {
+async function parseErrorResponse(response) {
+  let detail = `HTTP ${response.status} ${response.statusText}`.trim();
+  try {
+    const text = await response.text();
+    if (!text) return detail;
+    try {
+      const errJson = JSON.parse(text);
+      if (errJson?.detail) {
+        detail =
+          typeof errJson.detail === "string"
+            ? errJson.detail
+            : JSON.stringify(errJson.detail);
+      } else if (errJson?.message) {
+        detail = String(errJson.message);
+      }
+    } catch {
+      detail = text.slice(0, 300);
+    }
+  } catch {
+    // Ignore body read failures
+  }
+  return detail;
+}
+
+export async function uploadDatabase(file, apiKey = "") {
+  const formData = new FormData();
+  formData.append("file", file);
+
+  const headers = {};
+  if (apiKey && apiKey.trim()) {
+    headers["X-API-Key"] = apiKey.trim();
+  }
+
+  let response;
+  try {
+    response = await fetch(apiUrl("/upload-database"), {
+      method: "POST",
+      headers,
+      body: formData,
+    });
+  } catch (err) {
+    throw new Error(`Network error uploading database: ${err.message || err}`);
+  }
+
+  if (!response.ok) {
+    const detail = await parseErrorResponse(response);
+    throw new Error(detail);
+  }
+
+  return response.json();
+}
+
+export async function endDatabaseSession(fileId) {
+  if (!fileId) {
+    throw new Error("No active database session to end.");
+  }
+
+  let response;
+  try {
+    response = await fetch(apiUrl(`/session/${encodeURIComponent(fileId)}/end`), {
+      method: "POST",
+    });
+  } catch (err) {
+    throw new Error(`Network error ending database session: ${err.message || err}`);
+  }
+
+  if (!response.ok) {
+    const detail = await parseErrorResponse(response);
+    throw new Error(detail);
+  }
+
+  return response.json();
+}
+
+export async function streamSSE(url, body, onEvent, { signal } = {}) {
   let response;
   try {
     response = await fetch(apiUrl(url), {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+      },
       body: JSON.stringify(body),
+      signal,
     });
   } catch (err) {
+    if (err?.name === "AbortError") {
+      throw err;
+    }
     throw new Error(`Network error connecting to backend: ${err.message || err}`);
   }
 
   if (!response.ok) {
-    let detail = `HTTP ${response.status} ${response.statusText}`;
-    try {
-      const errJson = await response.json();
-      if (errJson?.detail) {
-        detail = typeof errJson.detail === "string" ? errJson.detail : JSON.stringify(errJson.detail);
-      }
-    } catch {
-      // Ignore non-JSON error body
-    }
+    const detail = await parseErrorResponse(response);
     throw new Error(detail);
   }
 
@@ -46,6 +119,7 @@ export async function streamSSE(url, body, onEvent) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
+  let receivedTerminal = false;
 
   const processBlock = (block) => {
     const lines = block.split(/\r?\n/);
@@ -57,30 +131,59 @@ export async function streamSSE(url, body, onEvent) {
     }
     if (!dataLines.length) return;
     const raw = dataLines.join("\n").trim();
-    if (!raw) return;
+    if (!raw || raw === "[DONE]") {
+      if (raw === "[DONE]") receivedTerminal = true;
+      return;
+    }
     try {
       const parsed = JSON.parse(raw);
+      if (
+        parsed?.status === "completed" ||
+        parsed?.node === "interrupt_event" ||
+        parsed?.error
+      ) {
+        receivedTerminal = true;
+      }
       onEvent(parsed);
     } catch {
-      // Ignore unparsable lines per contract
+      // Ignore unparsable SSE frames per contract
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
 
-    const parts = buffer.split(/\r?\n\r?\n/);
-    buffer = parts.pop() || "";
-    for (const part of parts) {
-      if (part.trim()) processBlock(part);
+      const parts = buffer.split(/\r?\n\r?\n/);
+      buffer = parts.pop() || "";
+      for (const part of parts) {
+        if (part.trim()) processBlock(part);
+      }
+    }
+
+    const remaining = decoder.decode();
+    if (remaining) buffer += remaining;
+    if (buffer.trim()) {
+      processBlock(buffer);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore lock release errors
     }
   }
 
-  if (buffer.trim()) {
-    processBlock(buffer);
-  }
+  return { receivedTerminal };
+}
+
+function addCompletedNode(completedNodes, nodeName) {
+  if (!nodeName) return completedNodes || [];
+  const prev = Array.isArray(completedNodes) ? completedNodes : [];
+  if (prev.includes(nodeName)) return prev;
+  return [...prev, nodeName];
 }
 
 export function applyEvent(turn, event) {
@@ -111,6 +214,7 @@ export function applyEvent(turn, event) {
 
   const node = event.node;
   const data = event.data;
+  const completedNodes = addCompletedNode(turn.completedNodes, node);
 
   switch (node) {
     case "thread_init":
@@ -122,6 +226,7 @@ export function applyEvent(turn, event) {
     case "route_intent":
       return {
         ...turn,
+        completedNodes,
         intent: data?.intent || turn.intent,
         stage: "route_intent",
       };
@@ -129,6 +234,7 @@ export function applyEvent(turn, event) {
     case "generate_sql_v1":
       return {
         ...turn,
+        completedNodes,
         sqlV1: data?.sql_v1 ?? turn.sqlV1,
         stage: "generate_sql_v1",
       };
@@ -136,6 +242,7 @@ export function applyEvent(turn, event) {
     case "execute_sql_v1":
       return {
         ...turn,
+        completedNodes,
         dfV1: data?.df_v1 ?? turn.dfV1,
         stage: "execute_sql_v1",
       };
@@ -143,6 +250,7 @@ export function applyEvent(turn, event) {
     case "reflect_sql_v1":
       return {
         ...turn,
+        completedNodes,
         sqlV2: data?.sql_v2 ?? turn.sqlV2,
         stage: "reflect_sql_v1",
       };
@@ -150,22 +258,36 @@ export function applyEvent(turn, event) {
     case "interrupt_event":
       return {
         ...turn,
+        completedNodes,
         interrupt: data || null,
         sqlV2: data?.sql_v2 ?? turn.sqlV2,
         status: "awaiting_decision",
         stage: "awaiting_decision",
       };
 
-    case "human_approval_node":
+    case "human_approval_node": {
+      const decision = data?.user_decision || turn.lastDecision;
+      const isRewrite = decision === "Reject & Rewrite";
       return {
         ...turn,
+        completedNodes: isRewrite ? ["route_intent"] : completedNodes,
         interrupt: null,
+        lastDecision: decision,
+        ...(isRewrite
+          ? {
+              sqlV1: "",
+              dfV1: null,
+              sqlV2: "",
+            }
+          : {}),
         status: "streaming",
       };
+    }
 
     case "execute_sql_v2":
       return {
         ...turn,
+        completedNodes,
         dfV2: data?.df_v2 ?? turn.dfV2,
         answer: data?.result && !Array.isArray(data?.df_v2) ? String(data.result) : turn.answer,
         stage: "execute_sql_v2",
@@ -174,6 +296,7 @@ export function applyEvent(turn, event) {
     case "execute_sql_v2_for_analysis":
       return {
         ...turn,
+        completedNodes,
         dfV2: data?.df_v2 ?? turn.dfV2,
         figures: [],
         executionOutput: "",
@@ -192,6 +315,7 @@ export function applyEvent(turn, event) {
           : data?.analysis_plan_code ?? data?.code ?? (data ? JSON.stringify(data, null, 2) : "");
       return {
         ...turn,
+        completedNodes,
         code: codeText || turn.code,
         analysisCode: codeText || turn.analysisCode,
         analysisAttempts: data?.analysis_attempts ?? turn.analysisAttempts,
@@ -200,29 +324,20 @@ export function applyEvent(turn, event) {
     }
 
     case "execution": {
-      const parts = [];
-      if (turn.code) parts.push(turn.code);
-      if (data?.execution_output) {
-        parts.push(`--- Execution Output ---\n${data.execution_output}`);
-      }
       return {
         ...turn,
-        code: parts.join("\n\n"),
+        completedNodes,
         executionOutput: data?.execution_output ?? turn.executionOutput,
+        executionOk: data?.execution_ok ?? turn.executionOk,
         figures: Array.isArray(data?.figures) ? data.figures : turn.figures,
         stage: "execution",
       };
     }
 
     case "reflect_advanced_analysis": {
-      const parts = [];
-      if (turn.code) parts.push(turn.code);
-      if (data?.analysis_plan_score !== undefined) {
-        parts.push(`--- Quality Score: ${data.analysis_plan_score}/10 ---`);
-      }
       return {
         ...turn,
-        code: parts.join("\n\n"),
+        completedNodes,
         score: data?.analysis_plan_score ?? turn.score,
         reflection: data?.reflection ?? turn.reflection,
         stage: "reflect_advanced_analysis",
@@ -230,25 +345,32 @@ export function applyEvent(turn, event) {
     }
 
     case "output_pdf": {
-      const parts = [];
-      if (turn.code) parts.push(turn.code);
-      if (data?.pdf_path) {
-        parts.push(`--- Report Generated ---\nPDF saved at: ${data.pdf_path}`);
-      }
       return {
         ...turn,
-        code: parts.join("\n\n"),
+        completedNodes,
         pdfPath: data?.pdf_path ?? turn.pdfPath,
         stage: "output_pdf",
       };
     }
 
-    case "search_web":
+    case "search_web": {
+      const incomingChunk =
+        typeof event.token === "string"
+          ? event.token
+          : typeof event.delta === "string"
+          ? event.delta
+          : typeof event.chunk === "string"
+          ? event.chunk
+          : typeof data?.result === "string"
+          ? data.result
+          : "";
       return {
         ...turn,
-        answer: (turn.answer || "") + (event.token ?? data?.result ?? ""),
+        completedNodes,
+        answer: (turn.answer || "") + incomingChunk,
         stage: "search_web",
       };
+    }
 
     default:
       return turn;

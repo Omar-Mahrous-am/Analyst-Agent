@@ -1,29 +1,47 @@
 import { useEffect, useRef, useState } from "react";
-import { applyEvent, getUserId, streamSSE } from "./api.js";
+import { applyEvent, endDatabaseSession, getUserId, streamSSE } from "./api.js";
 import Turn from "./Turn.jsx";
+import DbUploadModal from "./components/DbUploadModal.jsx";
+import {
+  AlertIcon,
+  BrandMark,
+  CheckIcon,
+  CloseIcon,
+  DatabaseIcon,
+  MenuIcon,
+  MessageSquareIcon,
+  PlusIcon,
+  SendIcon,
+  StopIcon,
+  TrashIcon,
+  UploadIcon,
+} from "./components/Icons.jsx";
 
-const EXAMPLE_QUERIES = [
+const EXAMPLE_PROMPTS = [
   {
-    tag: "Revenue Analytics",
-    title: "Top 5 Products by Revenue",
-    prompt: "What are our top 5 products by sales revenue?",
+    tag: "Trend Analysis",
+    title: "Sales Performance Over Time",
+    prompt: "Analyze sales performance over time.",
   },
   {
-    tag: "Color & Category",
-    title: "Revenue by Product Color",
-    prompt: "What are the top 5 colors that achieved the highest revenue across all products?",
+    tag: "Product Ranking",
+    title: "Top-Performing Products",
+    prompt: "Identify the top-performing products.",
   },
   {
-    tag: "Brand Performance",
-    title: "Sales Volume by Brand",
-    prompt: "Compare total units sold and sales revenue across all brands.",
+    tag: "Anomaly Detection",
+    title: "Customer & Activity Trends",
+    prompt: "Find unusual trends in customer activity.",
   },
   {
-    tag: "Web Research",
-    title: "Market Context Search",
-    prompt: "What are the key retail inventory KPIs every e-commerce brand should track?",
+    tag: "Executive Summary",
+    title: "Key Dataset Insights",
+    prompt: "Summarize the key insights from this dataset.",
   },
 ];
+
+const CONVERSATIONS_STORAGE_KEY = "analyst_agent_conversations_v1";
+const DB_SESSION_STORAGE_KEY = "analyst_agent_db_session_v1";
 
 function createEmptyTurn(question) {
   return {
@@ -31,6 +49,8 @@ function createEmptyTurn(question) {
     threadId: null,
     intent: null,
     stage: "route_intent",
+    completedNodes: [],
+    lastDecision: null,
     sqlV1: "",
     dfV1: null,
     sqlV2: "",
@@ -39,6 +59,7 @@ function createEmptyTurn(question) {
     code: "",
     analysisCode: "",
     executionOutput: "",
+    executionOk: null,
     figures: [],
     reflection: "",
     score: null,
@@ -50,74 +71,231 @@ function createEmptyTurn(question) {
   };
 }
 
+function createConversation() {
+  return {
+    id: crypto.randomUUID ? crypto.randomUUID() : `conv-${Date.now()}`,
+    title: "New Analysis",
+    createdAt: new Date().toISOString(),
+    turns: [],
+  };
+}
+
+function loadInitialConversations() {
+  try {
+    const raw = localStorage.getItem(CONVERSATIONS_STORAGE_KEY);
+    if (!raw) return [createConversation()];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return [createConversation()];
+    return parsed.map((conv) => ({
+      ...conv,
+      turns: Array.isArray(conv.turns)
+        ? conv.turns.map((t) =>
+            t.status === "streaming"
+              ? { ...t, status: "stopped", stage: "stopped" }
+              : t
+          )
+        : [],
+    }));
+  } catch {
+    return [createConversation()];
+  }
+}
+
+function loadInitialDbSession() {
+  try {
+    const raw = sessionStorage.getItem(DB_SESSION_STORAGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function App() {
-  const [turns, setTurns] = useState([]);
+  const [conversations, setConversations] = useState(loadInitialConversations);
+  const [activeConvId, setActiveConvId] = useState(() => loadInitialConversations()[0].id);
+  const [dbSession, setDbSession] = useState(loadInitialDbSession);
+  const [dbModalOpen, setDbModalOpen] = useState(false);
+  const [dbNotice, setDbNotice] = useState(null);
+  const [endingSession, setEndingSession] = useState(false);
+
   const [input, setInput] = useState("");
   const [streamingIndex, setStreamingIndex] = useState(null);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
   const bottomRef = useRef(null);
-  const turnRefs = useRef([]);
+  const textareaRef = useRef(null);
+  const abortControllerRef = useRef(null);
   const userIdRef = useRef(getUserId());
+
+  const activeConv =
+    conversations.find((c) => c.id === activeConvId) || conversations[0];
+  const turns = activeConv?.turns || [];
 
   const latestTurn = turns[turns.length - 1];
   const hasPendingInterrupt = latestTurn?.status === "awaiting_decision";
   const busy = streamingIndex !== null || hasPendingInterrupt;
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [turns]);
+    try {
+      // Avoid exceeding localStorage quota with large base64 PNG figures across many sessions
+      const slim = conversations.slice(0, 20).map((conv) => ({
+        ...conv,
+        turns: conv.turns.map((t) => ({
+          ...t,
+          figures: Array.isArray(t.figures) ? t.figures.slice(0, 4) : [],
+        })),
+      }));
+      localStorage.setItem(CONVERSATIONS_STORAGE_KEY, JSON.stringify(slim));
+    } catch {
+      // Ignore storage quota errors gracefully
+    }
+  }, [conversations]);
 
-  const updateTurnAt = (index, updater) => {
-    setTurns((prev) => prev.map((t, i) => (i === index ? updater(t) : t)));
+  useEffect(() => {
+    try {
+      if (dbSession) {
+        sessionStorage.setItem(DB_SESSION_STORAGE_KEY, JSON.stringify(dbSession));
+      } else {
+        sessionStorage.removeItem(DB_SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore sessionStorage failures
+    }
+  }, [dbSession]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+  }, [turns.length, latestTurn?.answer, latestTurn?.stage, latestTurn?.interrupt]);
+
+  useEffect(() => {
+    if (!dbNotice) return;
+    const timer = setTimeout(() => setDbNotice(null), 5000);
+    return () => clearTimeout(timer);
+  }, [dbNotice]);
+
+  const updateActiveTurns = (updater) => {
+    setConversations((prev) =>
+      prev.map((conv) => {
+        if (conv.id !== activeConv.id) return conv;
+        const nextTurns = updater(conv.turns);
+        const firstQuestion = nextTurns[0]?.question;
+        return {
+          ...conv,
+          title: firstQuestion
+            ? firstQuestion.length > 42
+              ? `${firstQuestion.slice(0, 42)}…`
+              : firstQuestion
+            : "New Analysis",
+          turns: nextTurns,
+        };
+      })
+    );
+  };
+
+  const updateTurnAt = (convId, index, updater) => {
+    setConversations((prev) =>
+      prev.map((conv) => {
+        if (conv.id !== convId) return conv;
+        const nextTurns = conv.turns.map((t, i) => (i === index ? updater(t) : t));
+        const firstQuestion = nextTurns[0]?.question;
+        return {
+          ...conv,
+          title: firstQuestion
+            ? firstQuestion.length > 42
+              ? `${firstQuestion.slice(0, 42)}…`
+              : firstQuestion
+            : "New Analysis",
+          turns: nextTurns,
+        };
+      })
+    );
   };
 
   async function submitQuestion(rawQuestion) {
     const question = rawQuestion.trim();
     if (!question || busy) return;
 
+    const targetConvId = activeConv.id;
     const newIndex = turns.length;
+
     setInput("");
-    setTurns((prev) => [...prev, createEmptyTurn(question)]);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = "auto";
+    }
+
+    updateActiveTurns((prevTurns) => [...prevTurns, createEmptyTurn(question)]);
     setStreamingIndex(newIndex);
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    const payload = {
+      question,
+      user_id: userIdRef.current,
+    };
+    if (dbSession?.fileId) {
+      payload.file_id = dbSession.fileId;
+    }
+
     try {
-      await streamSSE(
+      const result = await streamSSE(
         "/api/v1/analyst/sql_gen",
-        { question, user_id: userIdRef.current },
+        payload,
         (event) => {
-          updateTurnAt(newIndex, (t) => applyEvent(t, event));
+          updateTurnAt(targetConvId, newIndex, (t) => applyEvent(t, event));
+        },
+        { signal: controller.signal }
+      );
+
+      updateTurnAt(targetConvId, newIndex, (t) => {
+        if (t.status !== "streaming") return t;
+        if (result && !result.receivedTerminal && !t.answer && !t.sqlV2 && t.dfV2 === null) {
+          return {
+            ...t,
+            error: "Stream closed before completion.",
+            status: "error",
+            stage: "error",
+          };
         }
-      );
-      updateTurnAt(newIndex, (t) =>
-        t.status === "streaming" ? { ...t, status: "done", stage: "done" } : t
-      );
+        return { ...t, status: "done", stage: "done" };
+      });
     } catch (err) {
-      updateTurnAt(newIndex, (t) => ({
-        ...t,
-        error: err.message || "Request failed",
-        status: "error",
-        stage: "error",
-      }));
+      if (err?.name === "AbortError") {
+        updateTurnAt(targetConvId, newIndex, (t) => ({
+          ...t,
+          status: "stopped",
+          stage: "stopped",
+        }));
+      } else {
+        updateTurnAt(targetConvId, newIndex, (t) => ({
+          ...t,
+          error: err.message || "Request failed",
+          status: "error",
+          stage: "error",
+        }));
+      }
     } finally {
+      abortControllerRef.current = null;
       setStreamingIndex(null);
     }
-  }
-
-  function handleSubmit(e) {
-    if (e) e.preventDefault();
-    submitQuestion(input);
   }
 
   async function handleDecision(index, decision) {
     const target = turns[index];
     if (!target || streamingIndex !== null) return;
 
+    const targetConvId = activeConv.id;
     setStreamingIndex(index);
-    updateTurnAt(index, (t) => ({
+    updateTurnAt(targetConvId, index, (t) => ({
       ...t,
       interrupt: null,
       error: null,
+      lastDecision: decision,
       status: "streaming",
     }));
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     try {
       await streamSSE(
@@ -128,22 +306,106 @@ export default function App() {
           user_id: userIdRef.current,
         },
         (event) => {
-          updateTurnAt(index, (t) => applyEvent(t, event));
-        }
+          updateTurnAt(targetConvId, index, (t) => applyEvent(t, event));
+        },
+        { signal: controller.signal }
       );
-      updateTurnAt(index, (t) =>
+      updateTurnAt(targetConvId, index, (t) =>
         t.status === "streaming" ? { ...t, status: "done", stage: "done" } : t
       );
     } catch (err) {
-      updateTurnAt(index, (t) => ({
-        ...t,
-        error: err.message || "Resume request failed",
-        status: "error",
-        stage: "error",
-      }));
+      if (err?.name === "AbortError") {
+        updateTurnAt(targetConvId, index, (t) => ({
+          ...t,
+          status: "stopped",
+          stage: "stopped",
+        }));
+      } else {
+        updateTurnAt(targetConvId, index, (t) => ({
+          ...t,
+          error: err.message || "Resume request failed",
+          status: "error",
+          stage: "error",
+        }));
+      }
     } finally {
+      abortControllerRef.current = null;
       setStreamingIndex(null);
     }
+  }
+
+  function handleStopStreaming() {
+    abortControllerRef.current?.abort();
+  }
+
+  function handleNewAnalysis() {
+    if (busy) return;
+    if (turns.length === 0) {
+      setSidebarOpen(false);
+      return;
+    }
+    const fresh = createConversation();
+    setConversations((prev) => [fresh, ...prev]);
+    setActiveConvId(fresh.id);
+    setSidebarOpen(false);
+  }
+
+  function handleSelectConversation(id) {
+    if (busy) return;
+    setActiveConvId(id);
+    setSidebarOpen(false);
+  }
+
+  function handleDeleteConversation(e, id) {
+    e.stopPropagation();
+    if (busy) return;
+    setConversations((prev) => {
+      const remaining = prev.filter((c) => c.id !== id);
+      if (remaining.length === 0) {
+        const fresh = createConversation();
+        setActiveConvId(fresh.id);
+        return [fresh];
+      }
+      if (id === activeConvId) {
+        setActiveConvId(remaining[0].id);
+      }
+      return remaining;
+    });
+  }
+
+  async function handleEndDatabaseSession() {
+    if (!dbSession?.fileId || endingSession) return;
+    setEndingSession(true);
+    setDbNotice(null);
+    try {
+      await endDatabaseSession(dbSession.fileId);
+      const oldName = dbSession.filename;
+      setDbSession(null);
+      setDbNotice({
+        type: "success",
+        text: `Ended session for ${oldName}.`,
+      });
+    } catch (err) {
+      setDbNotice({
+        type: "error",
+        text: err.message || "Could not end database session.",
+      });
+    } finally {
+      setEndingSession(false);
+    }
+  }
+
+  function handleUploadSuccess(session) {
+    setDbSession(session);
+    setDbNotice({
+      type: "success",
+      text: `Connected ${session.filename} (${session.fileId.slice(0, 8)}).`,
+    });
+  }
+
+  function handleSubmit(e) {
+    if (e) e.preventDefault();
+    submitQuestion(input);
   }
 
   function handleKeyDown(e) {
@@ -153,193 +415,325 @@ export default function App() {
     }
   }
 
-  function scrollToTurn(idx) {
-    turnRefs.current[idx]?.scrollIntoView({ behavior: "smooth", block: "start" });
+  function handleTextareaChange(e) {
+    setInput(e.target.value);
+    const el = e.target;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
   }
 
+  const connectionState =
+    streamingIndex !== null
+      ? { label: "Streaming", tone: "streaming" }
+      : hasPendingInterrupt
+      ? { label: "Awaiting Review", tone: "warning" }
+      : latestTurn?.status === "error"
+      ? { label: "Attention Needed", tone: "error" }
+      : { label: "Ready", tone: "ready" };
+
   return (
-    <div className="workspace">
-      <aside className="sidebar">
-        <div className="brand-block">
-          <div className="brand-logo" aria-hidden="true">
-            <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
-              <path
-                d="M6 22L12.5 14.5L17.5 18.5L26 8"
-                stroke="#ffffff"
-                strokeWidth="2.6"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-              <circle cx="26" cy="8" r="2.5" fill="#22D3EE" />
-              <circle cx="12.5" cy="14.5" r="2" fill="#C4B5FD" />
-            </svg>
+    <div className="app-shell">
+      {sidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside className={`sidebar ${sidebarOpen ? "is-open" : ""}`} aria-label="Sidebar navigation">
+        <div className="sidebar-top">
+          <div className="brand-row">
+            <div className="brand-mark">
+              <BrandMark size={19} />
+            </div>
+            <div className="brand-copy">
+              <div className="brand-name">Analyst-Agent</div>
+              <div className="brand-sub">AI Data Analytics</div>
+            </div>
+            <button
+              type="button"
+              className="sidebar-close-btn"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Close sidebar"
+            >
+              <CloseIcon size={16} />
+            </button>
           </div>
-          <div>
-            <div className="brand-name">Analyst Agent</div>
-            <div className="brand-tag">AI Data Intelligence</div>
-          </div>
+
+          <button
+            type="button"
+            className="new-analysis-btn"
+            onClick={handleNewAnalysis}
+            disabled={busy}
+          >
+            <PlusIcon size={15} />
+            <span>New Analysis</span>
+          </button>
         </div>
 
-        <button
-          type="button"
-          className="new-session-btn"
-          disabled={busy || turns.length === 0}
-          onClick={() => setTurns([])}
-        >
-          <span>+</span> New Analysis Session
-        </button>
-
-        <div className="sidebar-section">
-          <div className="sidebar-heading">Session Queries ({turns.length})</div>
-          {turns.length === 0 ? (
-            <p className="sidebar-empty">No queries yet in this session.</p>
+        {/* Database Session Integration (/upload-database & /session/{file_id}/end) */}
+        <div className="sidebar-block">
+          <div className="sidebar-section-title">Database Session</div>
+          {dbSession ? (
+            <div className="db-session-card">
+              <div className="db-session-info">
+                <span className="db-active-dot" aria-hidden="true" />
+                <div className="db-session-text">
+                  <strong title={dbSession.filename}>{dbSession.filename}</strong>
+                  <span title={dbSession.fileId}>Session {dbSession.fileId.slice(0, 8)}</span>
+                </div>
+              </div>
+              <div className="db-session-actions">
+                <button
+                  type="button"
+                  className="sidebar-mini-btn"
+                  onClick={() => setDbModalOpen(true)}
+                  disabled={busy || endingSession}
+                >
+                  Replace
+                </button>
+                <button
+                  type="button"
+                  className="sidebar-mini-btn is-danger"
+                  onClick={handleEndDatabaseSession}
+                  disabled={busy || endingSession}
+                >
+                  {endingSession ? "Ending..." : "End Session"}
+                </button>
+              </div>
+            </div>
           ) : (
-            <ul className="session-list">
-              {turns.map((t, i) => (
-                <li key={i}>
-                  <button
-                    type="button"
-                    className={`session-item status-${t.status}`}
-                    onClick={() => scrollToTurn(i)}
-                  >
-                    <span className={`status-dot dot-${t.status}`} />
-                    <span className="session-item-text">{t.question}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
+            <button
+              type="button"
+              className="upload-db-trigger"
+              onClick={() => setDbModalOpen(true)}
+              disabled={busy}
+            >
+              <UploadIcon size={15} />
+              <span>Upload SQLite DB</span>
+            </button>
           )}
         </div>
 
-        <div className="sidebar-section">
-          <div className="sidebar-heading">Quick Starters</div>
-          <div className="starter-list">
-            {EXAMPLE_QUERIES.map((ex) => (
-              <button
-                key={ex.title}
-                type="button"
-                className="starter-chip"
-                disabled={busy}
-                onClick={() => submitQuestion(ex.prompt)}
-              >
-                <span className="starter-tag">{ex.tag}</span>
-                <span className="starter-title">{ex.title}</span>
-              </button>
-            ))}
+        {/* Conversation History */}
+        <div className="sidebar-block sidebar-history">
+          <div className="sidebar-section-title">
+            <span>Analyses ({conversations.length})</span>
           </div>
+          <ul className="conv-list">
+            {conversations.map((conv) => {
+              const isActive = conv.id === activeConv?.id;
+              return (
+                <li key={conv.id}>
+                  <button
+                    type="button"
+                    className={`conv-item ${isActive ? "is-active" : ""}`}
+                    onClick={() => handleSelectConversation(conv.id)}
+                    disabled={busy && !isActive}
+                  >
+                    <MessageSquareIcon size={14} />
+                    <span className="conv-title">{conv.title}</span>
+                    {conversations.length > 1 && !busy && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        className="conv-delete"
+                        title="Remove from local history"
+                        aria-label={`Remove ${conv.title}`}
+                        onClick={(e) => handleDeleteConversation(e, conv.id)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            handleDeleteConversation(e, conv.id);
+                          }
+                        }}
+                      >
+                        <TrashIcon size={12} />
+                      </span>
+                    )}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
         </div>
 
         <div className="sidebar-footer">
-          <div className="capability-pill">
-            <span className="cap-dot" />
-            <span>SQLite &middot; LangGraph &middot; Python BI</span>
+          <div className="sidebar-meta-row">
+            <DatabaseIcon size={13} />
+            <span>SQLite &middot; LangGraph &middot; SSE</span>
           </div>
         </div>
       </aside>
 
-      <div className="main-area">
-        <header className="top-bar">
-          <div className="top-bar-inner">
-            <div className="top-bar-left">
-              <span className="workspace-pill">Analytics Workbench</span>
-              <span className="top-bar-sub">
-                Text-to-SQL with Reflection, Python Sandbox &amp; Web Synthesis
-              </span>
+      <div className="workspace-main">
+        <header className="workspace-header">
+          <div className="header-inner">
+            <div className="header-left">
+              <button
+                type="button"
+                className="mobile-menu-btn"
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open navigation sidebar"
+              >
+                <MenuIcon size={18} />
+              </button>
+              <div>
+                <h1 className="header-title">Analyst-Agent</h1>
+                <p className="header-subtitle">Your AI-powered data analysis assistant</p>
+              </div>
             </div>
-            <div className="top-bar-right">
-              <span className={`live-indicator ${streamingIndex !== null ? "is-active" : ""}`}>
-                <span className="live-dot" />
-                {streamingIndex !== null
-                  ? "Streaming"
-                  : hasPendingInterrupt
-                  ? "Awaiting Review"
-                  : "Ready"}
+
+            <div className="header-right">
+              {dbSession ? (
+                <button
+                  type="button"
+                  className="header-db-pill is-connected"
+                  onClick={() => setDbModalOpen(true)}
+                  title={`Connected database: ${dbSession.filename}`}
+                >
+                  <DatabaseIcon size={13} />
+                  <span>{dbSession.filename}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="header-db-pill"
+                  onClick={() => setDbModalOpen(true)}
+                >
+                  <UploadIcon size={13} />
+                  <span>Connect DB</span>
+                </button>
+              )}
+
+              <span className={`conn-pill conn-${connectionState.tone}`}>
+                <span className="conn-dot" aria-hidden="true" />
+                <span>{connectionState.label}</span>
               </span>
             </div>
           </div>
         </header>
 
-        <main className="turns-container">
-          {turns.length === 0 ? (
-            <section className="welcome-hero">
-              <div className="hero-emblem" aria-hidden="true">
-                <svg viewBox="0 0 40 40" width="32" height="32" fill="none">
-                  <path
-                    d="M7 28L15.5 18L22 23L33 10"
-                    stroke="#ffffff"
-                    strokeWidth="3"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
+        {dbNotice && (
+          <div className={`toast-banner toast-${dbNotice.type}`} role="status">
+            {dbNotice.type === "success" ? <CheckIcon size={14} /> : <AlertIcon size={14} />}
+            <span>{dbNotice.text}</span>
+            <button
+              type="button"
+              className="toast-close"
+              onClick={() => setDbNotice(null)}
+              aria-label="Dismiss notification"
+            >
+              <CloseIcon size={13} />
+            </button>
+          </div>
+        )}
+
+        <main className="workspace-scroll">
+          <div className="workspace-content">
+            {turns.length === 0 ? (
+              <section className="welcome-view">
+                <div className="welcome-badge">
+                  <BrandMark size={22} />
+                </div>
+                <h2 className="welcome-heading">Turn your data into actionable insights.</h2>
+                <p className="welcome-desc">
+                  Ask questions about your data, generate SQL queries, explore trends, and create
+                  meaningful visualizations with your AI analyst.
+                </p>
+
+                <div className="prompt-grid">
+                  {EXAMPLE_PROMPTS.map((item) => (
+                    <button
+                      key={item.prompt}
+                      type="button"
+                      className="prompt-card"
+                      disabled={busy}
+                      onClick={() => submitQuestion(item.prompt)}
+                    >
+                      <span className="prompt-tag">{item.tag}</span>
+                      <strong className="prompt-title">{item.title}</strong>
+                      <span className="prompt-text">{item.prompt}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+            ) : (
+              <div className="turns-stack">
+                {turns.map((turn, idx) => (
+                  <Turn
+                    key={idx}
+                    turn={turn}
+                    isStreaming={streamingIndex === idx}
+                    onDecision={(decision) => handleDecision(idx, decision)}
+                    onRetry={(q) => submitQuestion(q)}
                   />
-                  <circle cx="33" cy="10" r="3.2" fill="#22D3EE" />
-                </svg>
-              </div>
-              <h2>Ask your data anything</h2>
-              <p>
-                Query your product database with automatic SQL review, inspect live tables,
-                launch sandboxed Python charts &amp; PDF reports, or research the web.
-              </p>
-
-              <div className="feature-strip">
-                <span className="feature-chip">Self-Correcting SQL</span>
-                <span className="feature-chip">Human-in-the-Loop Review</span>
-                <span className="feature-chip">Docker BI &amp; Charts</span>
-                <span className="feature-chip">Streaming Web Search</span>
-              </div>
-
-              <div className="example-grid">
-                {EXAMPLE_QUERIES.map((ex) => (
-                  <button
-                    key={ex.title}
-                    type="button"
-                    className="example-card"
-                    disabled={busy}
-                    onClick={() => submitQuestion(ex.prompt)}
-                  >
-                    <span className="example-tag">{ex.tag}</span>
-                    <strong>{ex.title}</strong>
-                    <span className="example-prompt">{ex.prompt}</span>
-                  </button>
                 ))}
               </div>
-            </section>
-          ) : (
-            turns.map((turn, idx) => (
-              <div key={idx} ref={(el) => (turnRefs.current[idx] = el)}>
-                <Turn
-                  turn={turn}
-                  isStreaming={streamingIndex !== null}
-                  onDecision={(decision) => handleDecision(idx, decision)}
-                />
-              </div>
-            ))
-          )}
-          <div ref={bottomRef} />
+            )}
+            <div ref={bottomRef} />
+          </div>
         </main>
 
-        <form className="input-bar" onSubmit={handleSubmit}>
-          <div className={`input-composer ${busy ? "is-disabled" : ""}`}>
-            <textarea
-              rows={1}
-              placeholder={
-                hasPendingInterrupt
-                  ? "Select an approval option above to resume..."
-                  : "Ask a SQL analytics question or general knowledge query..."
-              }
-              value={input}
-              disabled={busy}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={handleKeyDown}
-            />
-            <div className="composer-actions">
-              <span className="shortcut-hint">Enter to run &middot; Shift+Enter newline</span>
-              <button type="submit" className="send-btn" disabled={busy || !input.trim()}>
-                {streamingIndex !== null ? "Running..." : "Run Analysis"}
-              </button>
+        <footer className="composer-dock">
+          <form className="composer-form" onSubmit={handleSubmit}>
+            <div className={`composer-box ${busy ? "is-busy" : ""}`}>
+              <textarea
+                ref={textareaRef}
+                rows={1}
+                placeholder={
+                  hasPendingInterrupt
+                    ? "Select an approval option above to resume..."
+                    : "Ask a question about your data, SQL metrics, or market trends..."
+                }
+                value={input}
+                disabled={busy}
+                onChange={handleTextareaChange}
+                onKeyDown={handleKeyDown}
+                aria-label="Analysis prompt"
+              />
+              <div className="composer-bar">
+                <div className="composer-hints">
+                  <span className="shortcut-hint">Enter to send &middot; Shift+Enter for new line</span>
+                  {dbSession && (
+                    <span className="composer-db-tag">
+                      Using <strong>{dbSession.filename}</strong>
+                    </span>
+                  )}
+                </div>
+
+                <div className="composer-buttons">
+                  {streamingIndex !== null ? (
+                    <button
+                      type="button"
+                      className="stop-btn"
+                      onClick={handleStopStreaming}
+                    >
+                      <StopIcon size={13} />
+                      <span>Stop</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      className="send-btn"
+                      disabled={busy || !input.trim()}
+                    >
+                      <SendIcon size={14} />
+                      <span>Analyze</span>
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
-          </div>
-        </form>
+          </form>
+        </footer>
       </div>
+
+      <DbUploadModal
+        isOpen={dbModalOpen}
+        onClose={() => setDbModalOpen(false)}
+        onSuccess={handleUploadSuccess}
+      />
     </div>
   );
 }
